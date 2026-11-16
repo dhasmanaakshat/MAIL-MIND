@@ -1,2718 +1,659 @@
-import tkinter as tk
+"""MailMind - AI email assistant. This file is the window; the logic lives in backend/."""
 import threading
-import calendar as calendar_module
+import time
+from collections import Counter
+from datetime import date, datetime, timedelta
+from email.utils import parseaddr
+from tkinter import messagebox
 
-from matplotlib.figure import Figure
+import customtkinter as ctk
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
-from tkinter import ttk
-from tkinter import simpledialog, messagebox
-
-from backend.email_backend import (
-    get_saved_accounts,
-    get_gmail_service,
-    validate_account_label,
-    process_emails
-)
-from backend.database import (
-    initialize_database,
-    save_account,
-    save_email,
-    get_saved_emails,
-    get_email_priority_counts,
-    get_email_by_id,
-    clear_inbox,
-    get_tasks,
-    sync_action_tasks,
-    set_task_status,
-    delete_task,
-    add_manual_task
-)
-
-# MOUSE WHEEL ACTION LISTENER
-def enable_mousewheel_scrolling(canvas):
-    """Scroll a canvas when the pointer is over it or any of its children."""
-    def on_mousewheel(event):
-        widget = root.winfo_containing(event.x_root, event.y_root)
-        current = widget
-        while current is not None:
-            if current == canvas:
-                canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-                return "break"
-            parent_name = current.winfo_parent()
-            if not parent_name:
-                break
-            try:
-                current = current.nametowidget(parent_name)
-            except KeyError:
-                break
-
-    root.bind_all("<MouseWheel>", on_mousewheel, add="+")
-
-
-# ============================================================
-# COLORS
-# ============================================================
-
-
-bgcolor = "#0B0D10"
-sidebarcolor = "#15181E"
-overlaycolor = "#050607"
-
-
-buttoncolor = "#20242C"
-sidebarbuttoncolor = "#15181E"
-
-
-gold = "#D4AF37"
-lightgold = "#FFD700"
-
-
-white = "#FFFFFF"
-dark = "#111111"
-
-
-# ============================================================
-# MAIN WINDOW
-# ============================================================
-
-root = tk.Tk()
-
-root.title("MAILMIND - AI Email Assistant")
-root.geometry("1200x750")
-root.configure(bg=bgcolor)
-
-
-# ============================================================
-# ANIMATE BUTTON COLOURS
-# ============================================================
-
-def animate_color(
-    button,
-    start_color,
-    end_color,
-    steps=15,
-    delay=15
-):
-
-
-    if hasattr(button, "color_job") and button.color_job is not None:
-
-        root.after_cancel(button.color_job)
-
-
-    start_rgb = root.winfo_rgb(start_color)
-    end_rgb = root.winfo_rgb(end_color)
-
-    # Define update_color
-    def update_color(step):
-
-        ratio = step / steps
-
-        r = int(start_rgb[0] + (end_rgb[0] - start_rgb[0]) * ratio) // 256
-        g = int(start_rgb[1] + (end_rgb[1] - start_rgb[1]) * ratio) // 256
-        b = int(start_rgb[2] + (end_rgb[2] - start_rgb[2]) * ratio) // 256
-
-
-        current_color = f"#{r:02x}{g:02x}{b:02x}"
-
-        button.config(bg=current_color)
-
-
-        if step < steps:
-
-            button.color_job = root.after(
-                delay,
-                lambda: update_color(step + 1)
-            )
-
-        else:
-
-            button.color_job = None
-
-    update_color(0)
-
-
-# ============================================================
-# BUTTON HOVER FUNCTIONS
-# ============================================================
-
-def on_hover(event):
-
-    button = event.widget
-
-    button.config(fg=dark)
-
-    animate_color(
-        button,
-        button.cget("bg"),
-        lightgold
-    )
-
-
-# Handle button mouse leave
-def on_leave(event):
-
-    button = event.widget
-
-    button.config(fg=button.default_text_color)
-
-    animate_color(
-        button,
-        button.cget("bg"),
-        button.default_color
-    )
-
-
-# ============================================================
-# MAIN AREA
-# ============================================================
-
-main_area = tk.Frame(
-    root,
-    bg=bgcolor
-)
-
-main_area.pack(
-    fill="both",
-    expand=True
-)
-
-
-# Create the page container
-page_container = tk.Frame(
-    main_area,
-    bg=bgcolor
-)
-
-page_container.pack(
-    fill="both",
-    expand=True
-)
-
-
-# Create individual pages
-dashboard_frame = tk.Frame(
-    page_container,
-    bg=bgcolor
-)
-
-inbox_frame = tk.Frame(
-    page_container,
-    bg=bgcolor
-)
-
-analyzer_frame = tk.Frame(
-    page_container,
-    bg=bgcolor
-)
-
-todo_frame = tk.Frame(
-    page_container,
-    bg=bgcolor
-)
-
-# DISPLAY THE SELECTED PAGE
-
-def show_page(page_name):
-
-    dashboard_frame.pack_forget()
-    inbox_frame.pack_forget()
-    analyzer_frame.pack_forget()
-    todo_frame.pack_forget()
-
-    if page_name == "Dashboard":
-
-        dashboard_frame.pack(
-            fill="both",
-            expand=True
-        )
-
-    elif page_name in ["Inbox", "Important", "Urgent"]:
-
-        inbox_frame.pack(
-            fill="both",
-            expand=True
-        )
-
-        if page_name == "Important":
-            # Important is the AI priority classification, independent of urgency.
-            load_inbox(priority="Important")
-
-        elif page_name == "Urgent":
-            # Urgent contains every High-urgency email, regardless of priority.
-            load_inbox(urgency="High")
-
-        else:
-            load_inbox()
-
-    elif page_name == "Analyzer":
-
-        analyzer_frame.pack(
-            fill="both",
-            expand=True
-        )
-
-        load_analyzer()
-
-    elif page_name == "Action Centre":
-
-        todo_frame.pack(
-            fill="both",
-            expand=True
-        )
-
-        load_todo()
-
-
-# Fetch and analyze emails
-
-def fetch_emails():
-    selected_email = selected_account.get()
-    if not selected_email:
-        messagebox.showwarning("No Account Selected", "Please select a Gmail account first.", parent=root)
-        return
-
-    try:
-        start_day = datetime.strptime(start_date_picker.get().strip(), "%d-%m-%Y").date()
-        end_day = datetime.strptime(end_date_picker.get().strip(), "%d-%m-%Y").date()
-        if end_day < start_day:
-            raise ValueError("The end date cannot be earlier than the start date.")
-    except ValueError as error:
-        messagebox.showwarning(
-            "Invalid Date Range",
-            str(error) if "earlier" in str(error) else "Enter both dates in DD-MM-YYYY format.",
-            parent=root
-        )
-        return
-
-    fetch_button.config(state="disabled", text="Fetching...")
-    today_button.config(state="disabled")
-    account_status.config(text="Connecting and analyzing emails...", fg=gold)
-
-    def worker():
-        try:
-            accounts = get_saved_accounts()
-            account_label = next((a["label"] for a in accounts if a["email"] == selected_email), None)
-            if account_label is None:
-                raise ValueError("The selected Gmail account could not be found. Refresh connected accounts and try again.")
-            service, actual_email = get_gmail_service(account_label)
-            result = process_emails(service, start_day, end_day)
-            if not isinstance(result, dict):
-                raise TypeError("process_emails() did not return a results dictionary.")
-            required_keys = ("total", "successful", "failed", "emails")
-            missing_keys = [key for key in required_keys if key not in result]
-            if missing_keys:
-                raise KeyError("The backend result is missing: " + ", ".join(missing_keys))
-            save_account(actual_email, account_label)
-            for email_data in result["emails"]:
-                save_email(actual_email, email_data)
-            root.after(0, lambda: fetch_successfully(result, actual_email))
-        except Exception as error:
-            root.after(0, lambda message=str(error): fetch_failed(message))
-
-    threading.Thread(target=worker, daemon=True).start()
-
-
-# Display email processing results
-def fetch_successfully(result, email):
-
-
-    fetch_button.config(state="normal", text="Fetch Emails")
-    today_button.config(state="normal")
-
-
-    account_status.config(
-        text=f"Last fetched: {email}",
-        fg=white
-    )
-
-    load_inbox()
-
-    messagebox.showinfo(
-        "Email Fetch Complete",
-        f"Email processing completed.\n\n"
-        f"Account: {email}\n"
-        f"Total Emails: {result['total']}\n"
-        f"Successfully Analyzed: {result['successful']}\n"
-        f"Failed: {result['failed']}",
-        parent=root
-    )
-
-
-# Handle email fetching errors
-def fetch_failed(error):
-
-
-    fetch_button.config(state="normal", text="Fetch Emails")
-    today_button.config(state="normal")
-
-
-    account_status.config(
-        text="Email fetching failed.",
-        fg="red"
-    )
-
-
-    messagebox.showerror(
-        "Fetch Error",
-        f"An error occurred while fetching emails:\n\n{error}",
-        parent=root
-    )
-
-
-# ============================================================
-# TOP BAR
-# ============================================================
-
-top_bar = tk.Frame(
-    dashboard_frame,
-    bg=bgcolor
-)
-
-top_bar.pack(
-    fill="x",
-    padx=20,
-    pady=15
-)
-
-
-# ============================================================
-# MAIN SCREEN TITLE
-# ============================================================
-
-home_title = tk.Label(
-    dashboard_frame,
-    text="MAIL MIND",
-    bg=bgcolor,
-    fg=gold,
-    font=("Arial", 42, "bold")
-)
-
-home_title.place(
-    relx=0.5,
-    y=100,
-    anchor="n"
-)
-
-
-# ============================================================
-# GMAIL ACCOUNT MANAGER
-# ============================================================
-
-account_frame = tk.Frame(
-    dashboard_frame,
-    bg=sidebarcolor,
-    padx=25,
-    pady=20
-)
-
-account_frame.place(
-    relx=0.5,
-    y=250,
-    anchor="n",
-    width=650
-)
-
-
-account_title = tk.Label(
-    account_frame,
-    text="GMAIL ACCOUNTS",
-    bg=sidebarcolor,
-    fg=gold,
-    font=("Arial", 18, "bold")
-)
-
-account_title.pack(
-    anchor="w",
-    pady=(0, 15)
-)
-
-
-account_status = tk.Label(
-    account_frame,
-    text="Loading connected accounts...",
-    bg=sidebarcolor,
-    fg=white,
-    font=("Arial", 11)
-)
-
-account_status.pack(
-    anchor="w",
-    pady=10
-)
-
-
-account_list = tk.Frame(
-    account_frame,
-    bg=sidebarcolor
-)
-
-account_list.pack(
-    fill="x"
-)
-
-
-account_selection_label = tk.Label(
-    account_frame,
-    text="SELECT GMAIL ACCOUNT",
-    bg=sidebarcolor,
-    fg=gold,
-    font=("Arial", 11, "bold")
-)
-
-account_selection_label.pack(
-    anchor="w",
-    pady=(20, 8)
-)
-
-selected_account = tk.StringVar()
-
-style = ttk.Style()
-
-style.theme_use("clam")
-
-style.configure(
-    "Custom.TCombobox",
-    fieldbackground="#20242C",
-    background="#20242C",
-    foreground="#FFFFFF",
-    arrowcolor="#D4AF37",
-    bordercolor="#D4AF37",
-    lightcolor="#D4AF37",
-    darkcolor="#D4AF37"
-)
-
-style.map(
-    "Custom.TCombobox",
-    fieldbackground=[("readonly", "#20242C")],
-    foreground=[("readonly", "#FFFFFF")],
-    selectbackground=[("readonly", "#20242C")],
-    selectforeground=[("readonly", "#FFFFFF")]
-)
-
-account_dropdown = ttk.Combobox(
-    account_frame,
-    textvariable=selected_account,
-    state="readonly",
-    font=("Arial", 11),
-    width=45,
-    style = "Custom.TCombobox"
-)
-
-account_dropdown.pack(
-    fill="x",
-    pady=(0, 15)
-)
-
-
-# DATE RANGE CONTROLS + REUSABLE THEMED CALENDAR
-
-def open_calendar(entry, parent=root):
-    """Open a reusable charcoal-and-gold calendar and write the chosen date."""
-    current_text = entry.get().strip()
-    try:
-        selected = datetime.strptime(current_text, "%d-%m-%Y").date()
-    except ValueError:
-        selected = datetime.now().date()
-
-    view_year, view_month = selected.year, selected.month
-    popup = tk.Toplevel(parent)
-    popup.title("Select Date")
-    popup.configure(bg=sidebarcolor)
-    popup.transient(parent)
-    popup.resizable(False, False)
-    popup.grab_set()
-
-    header = tk.Frame(popup, bg=sidebarcolor)
-    header.pack(fill="x", padx=12, pady=(12, 8))
-    month_label = tk.Label(header, bg=sidebarcolor, fg=gold, font=("Arial", 12, "bold"), width=17)
-    month_label.pack(side="left", expand=True)
-
-    grid_frame = tk.Frame(popup, bg=sidebarcolor)
-    grid_frame.pack(padx=12, pady=(0, 12))
-
-    def change_month(delta):
-        nonlocal view_year, view_month
-        view_month += delta
-        if view_month < 1:
-            view_month, view_year = 12, view_year - 1
-        elif view_month > 12:
-            view_month, view_year = 1, view_year + 1
-        draw_calendar()
-
-    tk.Button(header, text="‹", bg=buttoncolor, fg=gold, relief="flat", width=3,
-              activebackground=lightgold, command=lambda: change_month(-1)).pack(side="left")
-    tk.Button(header, text="›", bg=buttoncolor, fg=gold, relief="flat", width=3,
-              activebackground=lightgold, command=lambda: change_month(1)).pack(side="right")
-
-    def choose_day(day):
-        entry.delete(0, tk.END)
-        entry.insert(0, day.strftime("%d-%m-%Y"))
-        entry.config(fg=white)
-        popup.destroy()
-
-    def draw_calendar():
-        for child in grid_frame.winfo_children():
-            child.destroy()
-        month_label.config(text=f"{calendar_module.month_name[view_month]} {view_year}")
-        weekdays = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-        for col, name in enumerate(weekdays):
-            tk.Label(grid_frame, text=name, bg=sidebarcolor, fg="#AAAAAA",
-                     font=("Arial", 9, "bold"), width=4).grid(row=0, column=col, padx=2, pady=4)
-        today = datetime.now().date()
-        for row, week in enumerate(calendar_module.monthcalendar(view_year, view_month), start=1):
-            for col, day_number in enumerate(week):
-                if not day_number:
-                    tk.Label(grid_frame, text="", bg=sidebarcolor, width=4).grid(row=row, column=col, padx=2, pady=2)
-                    continue
-                day = datetime(view_year, view_month, day_number).date()
-                is_selected = day == selected
-                is_today = day == today
-                base_bg = gold if is_selected else ("#34302A" if is_today else buttoncolor)
-                base_fg = dark if is_selected else white
-                cell = tk.Label(grid_frame, text=str(day_number), bg=base_bg, fg=base_fg,
-                                font=("Arial", 9, "bold" if is_today or is_selected else "normal"),
-                                width=4, pady=7, cursor="hand2")
-                cell.grid(row=row, column=col, padx=2, pady=2)
-                cell.bind("<Button-1>", lambda event, chosen=day: choose_day(chosen))
-                cell.bind("<Enter>", lambda event, widget=cell: widget.config(bg=lightgold, fg=dark))
-                cell.bind("<Leave>", lambda event, widget=cell, bg=base_bg, fg=base_fg: widget.config(bg=bg, fg=fg))
-        footer = tk.Frame(grid_frame, bg=sidebarcolor)
-        footer.grid(row=7, column=0, columnspan=7, sticky="ew", pady=(8, 0))
-        tk.Button(footer, text="TODAY", bg=buttoncolor, fg=gold, relief="flat",
-                  command=lambda: choose_day(today)).pack(side="left")
-        tk.Button(footer, text="CLOSE", bg=buttoncolor, fg=white, relief="flat",
-                  command=popup.destroy).pack(side="right")
-
-    draw_calendar()
-    popup.update_idletasks()
-    popup.geometry(f"{popup.winfo_reqwidth()}x{popup.winfo_reqheight()}")
-
-
-def set_today_and_fetch():
-    today_text = datetime.now().strftime("%d-%m-%Y")
-    for entry in (start_date_picker, end_date_picker):
-        entry.delete(0, tk.END)
-        entry.insert(0, today_text)
-        entry.config(fg=white)
-    fetch_emails()
-
-
-date_label = tk.Label(account_frame, text="SELECT EMAIL DATE RANGE", bg=sidebarcolor, fg=gold,
-                      font=("Arial", 11, "bold"))
-date_label.pack(anchor="w", pady=(10, 8))
-
-def make_date_entry(parent):
-    entry = tk.Entry(parent, width=15, font=("Arial", 10), bg="#20242C", fg=white,
-                     insertbackground=white, relief="flat", highlightthickness=1,
-                     highlightbackground=gold, highlightcolor=lightgold)
-    entry.insert(0, "DD-MM-YYYY")
-    entry.config(fg="#888888")
-    entry.bind("<FocusIn>", lambda event, field=entry: (
-        field.delete(0, tk.END) if field.get() == "DD-MM-YYYY" else None,
-        field.config(fg=white)
-    ))
-    entry.bind("<FocusOut>", lambda event, field=entry: (
-        field.insert(0, "DD-MM-YYYY") if not field.get().strip() else None,
-        field.config(fg="#888888") if field.get() == "DD-MM-YYYY" else None
-    ))
-    return entry
-
-start_date_row = tk.Frame(account_frame, bg=sidebarcolor)
-start_date_row.pack(fill="x", pady=(0, 6))
-tk.Label(start_date_row, text="From", bg=sidebarcolor, fg=white, font=("Arial", 9)).pack(side="left", padx=(0, 8))
-start_date_picker = make_date_entry(start_date_row)
-start_date_picker.pack(side="left", ipady=5)
-tk.Button(start_date_row, text="📅", bg=buttoncolor, fg=gold, relief="flat",
-          activebackground=lightgold, command=lambda: open_calendar(start_date_picker)).pack(side="left", padx=(5, 12))
-
-tk.Label(start_date_row, text="To", bg=sidebarcolor, fg=white, font=("Arial", 9)).pack(side="left", padx=(0, 8))
-end_date_picker = make_date_entry(start_date_row)
-end_date_picker.pack(side="left", ipady=5)
-tk.Button(start_date_row, text="📅", bg=buttoncolor, fg=gold, relief="flat",
-          activebackground=lightgold, command=lambda: open_calendar(end_date_picker)).pack(side="left", padx=(5, 0))
-
-fetch_button = tk.Button(
-    account_frame,
-    text="Fetch Emails",
-    bg=buttoncolor,
-    fg=gold,
-    activebackground=lightgold,
-    activeforeground=dark,
-    relief="flat",
-    font=("Arial", 11, "bold"),
-    command=fetch_emails
-)
-
-fetch_button.pack(
-    anchor="w",
-    pady=(5, 10)
-)
-
-today_button = tk.Button(
-    account_frame, text="TODAY", bg=buttoncolor, fg=gold,
-    activebackground=lightgold, activeforeground=dark, relief="flat",
-    font=("Arial", 10, "bold"), command=set_today_and_fetch
-)
-today_button.pack(anchor="w", pady=(0, 5))
-
-
-refresh_button = tk.Button(
-    account_frame,
-    text="Refresh Accounts",
-    bg=buttoncolor,
-    fg=gold,
-    activebackground=lightgold,
-    activeforeground=dark,
-    relief="flat",
-    font=("Arial", 10),
-    command=lambda: load_accounts()
-)
-
-refresh_button.pack(
-    anchor="e",
-    pady=(15, 0)
-)
-
-#============================================================
-# ADD GMAIL ACCOUNT BUTTON
-#============================================================
-
-add_account_button = tk.Button(
-    account_frame,
-    text = "+ Add Gmail Account",
-    bg = buttoncolor,
-    fg = gold,
-    activebackground=lightgold,
-    activeforeground=dark,
-    relief = "flat",
-    font = ("Arial", 10),
-    command = lambda:add_gmail_account()
-)
-
-add_account_button.pack(
-    anchor = "w",
-    pady=(15,0)
-)
-
-# ============================================================
-# LOAD GMAIL ACCOUNTS
-# ============================================================
-
-def load_accounts():
-
-
-    account_status.config(
-        text="Loading connected accounts...",
-        fg=white
-    )
-
-    refresh_button.config(
-        state="disabled"
-    )
-
-
-    for widget in account_list.winfo_children():
-
-        widget.destroy()
-
-
-    # Retrieve Gmail accounts in the background
-    def fetch_accounts():
-
-        try:
-
-            accounts = get_saved_accounts()
-
-
-            root.after(
-                0,
-                lambda: display_accounts(accounts)
-            )
-
-        except Exception as error:
-
-            root.after(
-                0,
-                lambda error=error: account_loading_error(str(error))
-            )
-
-    threading.Thread(
-        target=fetch_accounts,
-        daemon=True
-    ).start()
-
-
-# ============================================================
-# DISPLAY GMAIL ACCOUNTS
-# ============================================================
-
-def display_accounts(accounts):
-
-    refresh_button.config(state="normal")
-
-    if not accounts:
-
-        account_status.config(
-            text="No connected Gmail accounts found.",
-            fg=white
-        )
-
-        account_dropdown["values"] = []
-        selected_account.set("")
-
-        return
-
-    account_status.config(
-        text=f"{len(accounts)} Gmail account(s) connected.",
-        fg=white
-    )
-
-
-    for widget in account_list.winfo_children():
-        widget.destroy()
-
-
-    account_emails = []
-
-    for account in accounts:
-
-        account_email = account["email"]
-
-        account_emails.append(account_email)
-
-        account_label = tk.Label(
-            account_list,
-            text=f"●  {account_email}",
-            bg=sidebarcolor,
-            fg=white,
-            font=("Arial", 11),
-            anchor="w",
-            padx=8,
-            pady=8
-        )
-
-        account_label.pack(fill="x")
-
-
-    account_dropdown["values"] = account_emails
-
-
-    if account_emails:
-
-        selected_account.set(account_emails[0])
-
-
-# ============================================================
-# ACCOUNT LOADING ERROR
-# ============================================================
-
-def account_loading_error(error):
-
-    refresh_button.config(
-        state="normal"
-    )
-
-    account_status.config(
-        text=f"Error loading accounts: {error}",
-        fg="red"
-    )
-
-
-# ============================================================
-# ADD GMAIL ACCOUNT
-# ============================================================
-
-def add_gmail_account():
-
-
-    account_name = simpledialog.askstring(
-        "Add Gmail Account",
-        "Enter an account label (e.g. personal2):",
-        parent=root
-    )
-
-
-    if account_name is None:
-        return
-
-    account_name = account_name.strip()
-
-
-    if not validate_account_label(account_name):
-
-        messagebox.showerror(
-            "Invalid Account Label",
-            "Use only letters, numbers, underscores and hyphens.",
-            parent=root
-        )
-
-        return
-
-
-    add_account_button.config(
-        state="disabled"
-    )
-
-    account_status.config(
-        text="Connecting to Google...",
-        fg=gold
-    )
-
-
-    # Authenticate the new Gmail account
-    def authenticate_account():
-
-        try:
-
-            service, actual_email = get_gmail_service(
-                account_name
-            )
-
-
-            root.after(
-                0,
-                lambda: account_added_successfully(actual_email)
-            )
-
-        except Exception as error:
-
-            root.after(
-                0,
-                lambda error=error: account_added_error(str(error))
-            )
-
-    threading.Thread(
-        target=authenticate_account,
-        daemon=True
-    ).start()
-
-
-# ============================================================
-# ACCOUNT ADDED SUCCESSFULLY
-# ============================================================
-
-def account_added_successfully(email):
-
-
-    add_account_button.config(
-        state="normal"
-    )
-
-    messagebox.showinfo(
-        "Gmail Connected",
-        f"Successfully connected:\n{email}",
-        parent=root
-    )
-
-
-    load_accounts()
-
-
-# ============================================================
-# ACCOUNT AUTHENTICATION ERROR
-# ============================================================
-
-def account_added_error(error):
-
-    add_account_button.config(
-        state="normal"
-    )
-
-    account_status.config(
-        text="Gmail authentication failed.",
-        fg="red"
-    )
-
-    messagebox.showerror(
-        "Authentication Error",
-        error,
-        parent=root
-    ) 
-
-# ============================================================
-# INBOX PAGE
-# ============================================================
-
-def clear_current_inbox():
-
-    account_email = selected_account.get()
-
-    if not account_email:
-        messagebox.showwarning(
-            "No Account Selected",
-            "Please select a Gmail account first.",
-            parent=root
-        )
-        return
-
-    confirm = messagebox.askyesno(
-        "Clear Inbox",
-        f"Are you sure you want to delete all saved emails "
-        f"for {account_email}?\n\n"
-        "This action cannot be undone.",
-        parent=root
-    )
-
-    if not confirm:
-        return
-
-    deleted_count = clear_inbox(account_email)
-
-    load_inbox()
-
-    messagebox.showinfo(
-        "Inbox Cleared",
-        f"Successfully deleted {deleted_count} saved email(s).",
-        parent=root
-    )
-
-
-inbox_header = tk.Frame(
-    inbox_frame,
-    bg=bgcolor
-)
-
-inbox_header.pack(
-    fill="x",
-    padx=30,
-    pady=(25, 15)
-)
-
-inbox_header.grid_columnconfigure(0, weight=1)
-inbox_header.grid_columnconfigure(1, weight=1)
-inbox_header.grid_columnconfigure(2, weight=1)
-
-inbox_title = tk.Label(
-    inbox_header,
-    text="INBOX",
-    bg=bgcolor,
-    fg=gold,
-    font=("Arial", 24, "bold"),
-    anchor="center",
-    justify="center"
-)
-
-inbox_title.grid(
-    row=0,
-    column=1,
-    sticky="ew"
-)
-
-clear_inbox_button = tk.Button(
-    inbox_header,
-    text="CLEAR INBOX",
-    bg="#8B3030",
-    fg="white",
-    activebackground="#B84040",
-    activeforeground="white",
-    relief="flat",
-    font=("Arial", 10, "bold"),
-    padx=18,
-    pady=9,
-    command=lambda: clear_current_inbox()
-)
-
-clear_inbox_button.grid(
-    row=0,
-    column=2,
-    sticky="e"
-)
-
-# Smooth hover feedback for the destructive action button.
-clear_inbox_button.default_color = "#8B3030"
-clear_inbox_button.default_text_color = "white"
-clear_inbox_button.bind(
-    "<Enter>",
-    lambda event: (
-        animate_color(clear_inbox_button, clear_inbox_button.cget("bg"), "#B84040"),
-        clear_inbox_button.config(fg="white")
-    )
-)
-clear_inbox_button.bind(
-    "<Leave>",
-    lambda event: (
-        animate_color(clear_inbox_button, clear_inbox_button.cget("bg"), clear_inbox_button.default_color),
-        clear_inbox_button.config(fg=clear_inbox_button.default_text_color)
-    )
-)
-
-# ============================================================
-# INBOX CONTENT AREA
-# ============================================================
-
-inbox_content = tk.Frame(
-    inbox_frame,
-    bg=bgcolor
-)
-
-inbox_content.pack(
-    fill="both",
-    expand=True,
-    padx=25,
-    pady=(0, 8)
-)
-
-
-# ============================================================
-# EMAIL LIST PANEL
-# ============================================================
-
-email_list_frame = tk.Frame(
-    inbox_content,
-    bg=sidebarcolor,
-    width=380
-)
-
-email_list_frame.pack(
-    side="left",
-    fill="both",
-    padx=(0, 15)
-)
-
-email_list_frame.pack_propagate(False)
-
-
-email_list_title = tk.Label(
-    email_list_frame,
-    text="SAVED EMAILS",
-    bg=sidebarcolor,
-    fg=gold,
-    font=("Arial", 14, "bold")
-)
-
-email_list_title.pack(
-    anchor="w",
-    padx=15,
-    pady=15
-)
-
-
-email_list_canvas = tk.Canvas(
-    email_list_frame,
-    bg=sidebarcolor,
-    highlightthickness=0
-)
-
-email_list_scrollbar = ttk.Scrollbar(
-    email_list_frame,
-    orient="vertical",
-    command=email_list_canvas.yview
-)
-
-email_list_inner = tk.Frame(
-    email_list_canvas,
-    bg=sidebarcolor
-)
-
-email_list_inner.bind(
-    "<Configure>",
-    lambda event: email_list_canvas.configure(
-        scrollregion=email_list_canvas.bbox("all")
-    )
-)
-
-email_list_canvas.create_window(
-    (0, 0),
-    window=email_list_inner,
-    anchor="nw"
-)
-
-email_list_canvas.configure(
-    yscrollcommand=email_list_scrollbar.set
-)
-
-email_list_canvas.pack(
-    side="left",
-    fill="both",
-    expand=True
-)
-
-email_list_scrollbar.pack(
-    side="right",
-    fill="y"
-)
-enable_mousewheel_scrolling(email_list_canvas)
-
-
-# ============================================================
-# EMAIL DETAILS PANEL
-# ============================================================
-
-email_details_frame = tk.Frame(
-    inbox_content,
-    bg=sidebarcolor
-)
-
-email_details_frame.pack(
-    side="right",
-    fill="both",
-    expand=True
-)
-
-
-# Scrollable reading pane
-
-details_canvas = tk.Canvas(
-    email_details_frame,
-    bg=sidebarcolor,
-    highlightthickness=0
-)
-
-details_scrollbar = ttk.Scrollbar(
-    email_details_frame,
-    orient="vertical",
-    command=details_canvas.yview
-)
-
-details_inner = tk.Frame(
-    details_canvas,
-    bg=sidebarcolor
-)
-
-details_inner.bind(
-    "<Configure>",
-    lambda event: details_canvas.configure(
-        scrollregion=details_canvas.bbox("all")
-    )
-)
-
-details_window = details_canvas.create_window(
-    (0, 0),
-    window=details_inner,
-    anchor="nw"
-)
-
-details_canvas.configure(
-    yscrollcommand=details_scrollbar.set
-)
-
-details_canvas.pack(
-    side="left",
-    fill="both",
-    expand=True
-)
-
-details_scrollbar.pack(
-    side="right",
-    fill="y"
-)
-enable_mousewheel_scrolling(details_canvas)
-
-
-# Adjust inner frame width to canvas width
-
-details_canvas.bind(
-    "<Configure>",
-    lambda event: details_canvas.itemconfig(
-        details_window,
-        width=event.width
-    )
-)
-
-
-# Email subject
-
-email_details_title = tk.Label(
-    details_inner,
-    text="SELECT AN EMAIL",
-    bg=sidebarcolor,
-    fg=gold,
-    font=("Arial", 20, "bold"),
-    wraplength=650,
-    justify="left"
-)
-
-email_details_title.pack(
-    anchor="w",
-    padx=20,
-    pady=(25, 15)
-)
-
-
-# Email information and content
-
-email_details_text = tk.Text(
-    details_inner,
-    bg=sidebarcolor,
-    fg=white,
-    font=("Arial", 11),
-    wrap="word",
-    relief="flat",
-    borderwidth=0,
-    padx=20,
-    pady=10,
-    height=30,
-    state="disabled"
-)
-
-email_details_text.pack(
-    fill="both",
-    expand=True
-)
-
-# ============================================================
-# LOAD SAVED EMAILS
-# ============================================================
-
-# EMAIL CARD HOVER EFFECTS
-
-def update_email_card_hover(card, background_widgets, text_widgets):
-
-    pointer_x = root.winfo_pointerx()
-    pointer_y = root.winfo_pointery()
-
-    left = card.winfo_rootx()
-    top = card.winfo_rooty()
-    right = left + card.winfo_width()
-    bottom = top + card.winfo_height()
-
-    is_inside = (
-        left <= pointer_x < right
-        and top <= pointer_y < bottom
-    )
-
-    if is_inside == card.hovered:
-        return
-
-    card.hovered = is_inside
-
-    for widget in background_widgets:
-
-        target_color = (
-            lightgold if is_inside
-            else widget.default_color
-        )
-
-        animate_color(
-            widget,
-            widget.cget("bg"),
-            target_color
-        )
-
-    for widget in text_widgets:
-
-        target_color = (
-            dark if is_inside
-            else widget.default_text_color
-        )
-
-        widget.config(fg=target_color)
-
-# LOAD MAILS IN INBOX
-
-def email_sort_datetime(value):
-    """Parse Gmail's Date header for reliable newest-first ordering."""
-    if not value:
-        return datetime.min.replace(tzinfo=timezone.utc)
-    try:
-        parsed = parsedate_to_datetime(value)
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc)
-    except (TypeError, ValueError, OverflowError):
-        try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=timezone.utc)
-            return parsed.astimezone(timezone.utc)
-        except (TypeError, ValueError, OverflowError):
-            return datetime.min.replace(tzinfo=timezone.utc)
-
-
-def format_email_date(value):
-    parsed = email_sort_datetime(value)
-    if parsed == datetime.min.replace(tzinfo=timezone.utc):
-        return "Date unavailable"
-    return parsed.astimezone().strftime("%d %b %Y • %I:%M %p")
-
-
-def load_inbox(priority=None, urgency=None):
-
-    account_email = selected_account.get()
-
-    for widget in email_list_inner.winfo_children():
-        widget.destroy()
-
-    if not account_email:
-
-        email_details_title.config(
-            text="NO ACCOUNT SELECTED"
-        )
-
-        email_details_text.config(state="normal")
-        email_details_text.delete("1.0", tk.END)
-
-        email_details_text.insert(
-            tk.END,
-            "Select a Gmail account from the Dashboard first."
-        )
-
-        email_details_text.config(state="disabled")
-
-        return
-
-    emails = get_saved_emails(
-        account_email,
-        priority=priority,
-        urgency=urgency
-    )
-
-    if not emails:
-
-        email_details_title.config(
-            text="INBOX EMPTY"
-        )
-
-        email_details_text.config(state="normal")
-        email_details_text.delete("1.0", tk.END)
-
-        if priority == "Important":
-            counts = get_email_priority_counts(account_email)
-            important_count = counts.get("Important", 0)
-            action_count = counts.get("Action Needed", 0)
-            normal_count = counts.get("Normal", 0)
-            empty_message = (
-                "No emails currently have the exact AI priority 'Important'.\n\n"
-                f"Saved email classification totals:\n"
-                f"• Important: {important_count}\n"
-                f"• Action Needed: {action_count}\n"
-                f"• Normal: {normal_count}\n\n"
-                "'Action Needed' is a separate priority, so those emails are not "
-                "placed in Important. They appear in Action Centre only when "
-                "the AI also marks action_required as true."
-            )
-        else:
-            empty_message = "No saved emails found for this Gmail account."
-
-        email_details_text.insert(tk.END, empty_message)
-
-        email_details_text.config(state="disabled")
-
-        return
-
-    # Sort all saved messages by the date they were actually received,
-    # newest first (not by the date they happened to be fetched).
-    emails.sort(key=lambda item: email_sort_datetime(item.get("timestamp")), reverse=True)
-
-    for email in emails:
-
-        email_button = tk.Button(
-            email_list_inner,
-            text=(
-                f"{email['subject'] or 'No Subject'}\n"
-                f"{email['sender'] or 'Unknown Sender'}\n"
-                f"Date: {format_email_date(email.get('timestamp'))}\n"
-                f"Priority: {email['priority']} | "
-                f"{email['category']}"
-            ),
-            bg=buttoncolor,
-            fg=white,
-            activebackground=lightgold,
-            activeforeground=dark,
-            relief="flat",
-            font=("Arial", 10),
-            anchor="w",
-            justify="left",
-            wraplength=330,
-            padx=12,
-            pady=12,
-            command=lambda email_id=email["email_id"]: show_email_details(email_id)
-        )
-
-        email_button.default_color = buttoncolor
-        email_button.default_text_color = white
-
-        email_button.bind(
-            "<Enter>",
-            lambda event, button=email_button: (
-                animate_color(
-                    button,
-                    button.cget("bg"),
-                    lightgold
-                ),
-                button.config(fg=dark)
-            )
-        )
-
-        email_button.bind(
-            "<Leave>",
-            lambda event, button=email_button: (
-                animate_color(
-                    button,
-                    button.cget("bg"),
-                    button.default_color
-                ),
-                button.config(fg=button.default_text_color)
-            )
-        )
-
-        email_button.pack(
-            fill="x",
-            padx=8,
-            pady=5
-        )
-
-    email_details_title.config(
-        text="SELECT AN EMAIL"
-    )
-
-    email_details_text.config(state="normal")
-    email_details_text.delete("1.0", tk.END)
-
-    email_details_text.insert(
-        tk.END,
-        f"{len(emails)} saved email(s) loaded.\n\n"
-        "Select an email from the left panel to read it."
-    )
-
-    email_details_text.config(state="disabled")
-
-
-# ============================================================
-# EMAIL ANALYZER
-# ============================================================
-
-def load_analyzer():
-
-    # Rebuild Analyzer inside a vertically scrollable canvas.
-    for widget in analyzer_frame.winfo_children():
-        widget.destroy()
-
-    analyzer_canvas = tk.Canvas(
-        analyzer_frame,
-        bg=bgcolor,
-        highlightthickness=0
-    )
-    analyzer_scrollbar = ttk.Scrollbar(
-        analyzer_frame,
-        orient="vertical",
-        command=analyzer_canvas.yview
-    )
-    analyzer_content = tk.Frame(analyzer_canvas, bg=bgcolor)
-    analyzer_window = analyzer_canvas.create_window(
-        (0, 0), window=analyzer_content, anchor="nw"
-    )
-    analyzer_content.bind(
-        "<Configure>",
-        lambda event: analyzer_canvas.configure(
-            scrollregion=analyzer_canvas.bbox("all")
-        )
-    )
-    analyzer_canvas.bind(
-        "<Configure>",
-        lambda event: analyzer_canvas.itemconfigure(
-            analyzer_window, width=event.width
-        )
-    )
-    analyzer_canvas.configure(yscrollcommand=analyzer_scrollbar.set)
-    analyzer_canvas.pack(side="left", fill="both", expand=True)
-    analyzer_scrollbar.pack(side="right", fill="y")
-    enable_mousewheel_scrolling(analyzer_canvas)
-
-    account_email = selected_account.get()
-
-    # Page heading
-    heading = tk.Label(
-        analyzer_content,
-        text="EMAIL ANALYZER",
-        bg=bgcolor,
-        fg=gold,
-        font=("Arial", 24, "bold")
-    )
-
-    heading.pack(
-        fill="x",
-        pady=(30, 5)
-    )
-
-    subtitle = tk.Label(
-        analyzer_content,
-        text="Your email intelligence overview",
-        bg=bgcolor,
-        fg=white,
-        font=("Arial", 11)
-    )
-
-    subtitle.pack(
-        fill="x",
-        pady=(0, 25)
-    )
-
-
-
-    # Check account selection
-    if not account_email:
-
-        tk.Label(
-            analyzer_content,
-            text="Please select a Gmail account first.",
-            bg=bgcolor,
-            fg=white,
-            font=("Arial", 14)
-        ).pack(pady=50)
-
-        return
-
-    # Retrieve saved emails
-    emails = get_saved_emails(account_email)
-
-    # Calculate statistics
-    total_emails = len(emails)
-
-    important_count = sum(
-        1 for email in emails
-        if email["priority"] == "Important"
-    )
-
-    urgent_count = sum(
-        1 for email in emails
-        if email["urgency"] == "High"
-    )
-
-    action_count = sum(
-        1 for email in emails
-        if email["action_required"]
-    )
-
-    both_count = sum(
-        1 for email in emails
-        if email["priority"] == "Important"
-        and email["urgency"] == "High"
-    )
-
-    # Statistics cards
-    stats_frame = tk.Frame(
-        analyzer_content,
-        bg=bgcolor
-    )
-
-    stats_frame.pack(
-        fill="x",
-        padx=25,
-        pady=10
-    )
-
-    statistics = [
-        ("TOTAL EMAILS", total_emails),
-        ("IMPORTANT", important_count),
-        ("URGENT", urgent_count),
-        ("ACTION REQUIRED", action_count)
-    ]
-
-    for index, (title, value) in enumerate(statistics):
-
-        card = tk.Frame(
-            stats_frame,
-            bg=sidebarcolor,
-            padx=20,
-            pady=20
-        )
-
-        card.grid(
-            row=0,
-            column=index,
-            padx=8,
-            sticky="nsew"
-        )
-
-        stats_frame.grid_columnconfigure(
-            index,
-            weight=1
-        )
-
-        tk.Label(
-            card,
-            text=title,
-            bg=sidebarcolor,
-            fg=gold,
-            font=("Arial", 10, "bold")
-        ).pack(anchor="w")
-
-        tk.Label(
-            card,
-            text=str(value),
-            bg=sidebarcolor,
-            fg=white,
-            font=("Arial", 25, "bold")
-        ).pack(anchor="w", pady=(10, 0))
-
-    # TWO ANALYZING CHART SIDE BY SIDE
-
-    charts_row = tk.Frame(
-        analyzer_content,
-        bg=bgcolor
-    )
-
-    charts_row.pack(
-        fill="x",
-        padx=20,
-        pady=(18, 22)
-    )
-
-    # Priority chart
-    priority_values = [
-        sum(1 for email in emails if email["priority"] == p)
-        for p in ["Action Needed", "Important", "Normal"]
-    ]
-
-    create_donut_chart(
-        charts_row,
-        "PRIORITY DISTRIBUTION",
-        ["Action Needed", "Important", "Normal"],
-        priority_values
-    )
-
-    # Urgency chart
-    urgency_values = [
-        sum(1 for email in emails if email["urgency"] == u)
-        for u in ["High", "Medium", "Low"]
-    ]
-
-    create_donut_chart(
-        charts_row,
-        "URGENCY DISTRIBUTION",
-        ["High", "Medium", "Low"],
-        urgency_values
-    )
-
-    # Build category counts before drawing the category chart.
-    categories = {}
-    for email in emails:
-        category = email["category"] or "Unclassified"
-        categories[category] = categories.get(category, 0) + 1
-
-    # Category chart
-    create_category_chart(
-        analyzer_content,
-        categories
-    )
-
-    # Classification section
-    classification_frame = tk.Frame(
-        analyzer_content,
-        bg=sidebarcolor,
-        padx=25,
-        pady=20
-    )
-
-    classification_frame.pack(
-        fill="x",
-        padx=33,
-        pady=25
-    )
-
-    tk.Label(
-        classification_frame,
-        text="EMAIL CLASSIFICATION",
-        bg=sidebarcolor,
-        fg=gold,
-        font=("Arial", 15, "bold")
-    ).pack(anchor="w", pady=(0, 15))
-
-    # Priority classification
-    priorities = ["Action Needed", "Important", "Normal"]
-
-    tk.Label(
-        classification_frame,
-        text="PRIORITY",
-        bg=sidebarcolor,
-        fg=white,
-        font=("Arial", 11, "bold")
-    ).pack(anchor="w")
-
-    for priority in priorities:
-
-        count = sum(
-            1 for email in emails
-            if email["priority"] == priority
-        )
-
-        tk.Label(
-            classification_frame,
-            text=f"{priority}: {count}",
-            bg=sidebarcolor,
-            fg=white,
-            font=("Arial", 11)
-        ).pack(anchor="w", pady=3)
-
-    # Urgency classification
-    tk.Label(
-        classification_frame,
-        text="URGENCY",
-        bg=sidebarcolor,
-        fg=white,
-        font=("Arial", 11, "bold")
-    ).pack(anchor="w", pady=(15, 5))
-
-    for urgency in ["High", "Medium", "Low"]:
-
-        count = sum(
-            1 for email in emails
-            if email["urgency"] == urgency
-        )
-
-        tk.Label(
-            classification_frame,
-            text=f"{urgency}: {count}",
-            bg=sidebarcolor,
-            fg=white,
-            font=("Arial", 11)
-        ).pack(anchor="w", pady=3)
-
-    # Category classification
-    tk.Label(
-        classification_frame,
-        text="CATEGORIES",
-        bg=sidebarcolor,
-        fg=white,
-        font=("Arial", 11, "bold")
-    ).pack(anchor="w", pady=(15, 5))
-
-    if categories:
-
-        for category, count in sorted(
-            categories.items(),
-            key=lambda item: item[1],
-            reverse=True
-        ):
-
-            tk.Label(
-                classification_frame,
-                text=f"{category}: {count}",
-                bg=sidebarcolor,
-                fg=white,
-                font=("Arial", 11)
-            ).pack(anchor="w", pady=3)
-
-    else:
-
-        tk.Label(
-            classification_frame,
-            text="No categories available.",
-            bg=sidebarcolor,
-            fg=white
-        ).pack(anchor="w")
-
-
-    # Important + Urgent overlap
-    tk.Label(
-        analyzer_content,
-        text=f"IMPORTANT AND URGENT: {both_count}",
-        bg=bgcolor,
-        fg=gold,
-        font=("Arial", 13, "bold")
-    ).pack(anchor="w", padx=35, pady=5)
-
-# DONUT CHART
-
-def create_donut_chart(parent, title, labels, values):
-
-    chart_frame = tk.Frame(
-        parent,
-        bg=sidebarcolor,
-        padx=10,
-        pady=10
-    )
-
-    chart_frame.pack(
-    side="left",
-    fill="both",
-    expand=True,
-    padx=10,
-    pady=10
-    )
-
-    fig = Figure(
-        figsize=(4, 3),
-        dpi=100,
-        facecolor=sidebarcolor
-    )
-
-    ax = fig.add_subplot(111)
-    ax.set_facecolor(sidebarcolor)
-
-    # Remove categories with zero emails
-    filtered = [
-        (label, value)
-        for label, value in zip(labels, values)
-        if value > 0
-    ]
-
-    if filtered:
-
-        filtered_labels, filtered_values = zip(*filtered)
-
-        chart_colors = [
-            "#D4AF37",
-            "#4A90E2",
-            "#50C878",
-            "#E57373",
-            "#9C7BD1"
-        ]
-
-        ax.pie(
-            filtered_values,
-            labels=filtered_labels,
-            autopct="%1.1f%%",
-            startangle=90,
-            colors=chart_colors[:len(filtered_values)],
-            wedgeprops={
-                "width": 0.4,
-                "edgecolor": sidebarcolor
-            },
-            textprops={
-                "color": "white",
-                "fontsize": 9
-            }
-        )
-
-    else:
-
-        ax.text(
-            0,
-            0,
-            "No data available",
-            ha="center",
-            va="center",
-            color="white"
-        )
-
-    ax.set_title(
-        title,
-        color="white",
-        fontsize=12,
-        fontweight="bold",
-        pad=15
-    )
-
-    canvas = FigureCanvasTkAgg(
-        fig,
-        master=chart_frame
-    )
-
-    canvas.draw()
-
-    canvas.get_tk_widget().pack(
-        fill="both",
-        expand=True
-    )
-
-    return canvas
-
-# CATEGORY BAR CHART    
-
-def create_category_chart(parent, categories):
-
-    chart_frame = tk.Frame(
-        parent,
-        bg=sidebarcolor,
-        padx=15,
-        pady=15
-    )
-
-    chart_frame.pack(
-        fill="both",
-        expand=True,
-        padx=20,
-        pady=10
-    )
-
-    fig = Figure(
-        figsize=(8, 4),
-        dpi=100,
-        facecolor=sidebarcolor
-    )
-
-    ax = fig.add_subplot(111)
-    ax.set_facecolor(sidebarcolor)
-
-    if categories:
-
-        names = list(categories.keys())
-        counts = list(categories.values())
-
-        ax.barh(
-            names,
-            counts,
-            color="#D4AF37",
-            height=0.55
-        )
-
-        ax.invert_yaxis()
-
-        ax.set_xlabel(
-            "Number of Emails",
-            color="white"
-        )
-
-        ax.tick_params(
-            colors="white",
-            labelsize=9
-        )
-
-        ax.set_title(
-            "EMAIL CATEGORY DISTRIBUTION",
-            color="white",
-            fontsize=13,
-            fontweight="bold",
-            pad=15
-        )
-
-        ax.spines["bottom"].set_color("white")
-        ax.spines["left"].set_color("white")
-        ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
-
-    else:
-
-        ax.text(
-            0.5,
-            0.5,
-            "No category data available",
-            ha="center",
-            va="center",
-            color="white",
-            transform=ax.transAxes
-        )
-
-    fig.tight_layout()
-
-    canvas = FigureCanvasTkAgg(
-        fig,
-        master=chart_frame
-    )
-
-    canvas.draw()
-
-    canvas.get_tk_widget().pack(
-        fill="both",
-        expand=True
-    )
-
-    return canvas
-
-# ============================================================
-# DISPLAY EMAIL DETAILS
-# ============================================================
-
-def show_email_details(email_id):
-
-    email = get_email_by_id(email_id)
-
-    if email is None:
-
-        messagebox.showerror(
-            "Email Not Found",
-            "This email could not be retrieved from the database.",
-            parent=root
-        )
-
-        return
-
-    email_details_title.config(
-        text=email["subject"] or "No Subject"
-    )
-
-    email_details_text.config(state="normal")
-
-    email_details_text.delete("1.0", tk.END)
-
-    # Email information
-
-    email_details_text.insert(
-        tk.END,
-        f"FROM: {email['sender']}\n"
-    )
-
-    email_details_text.insert(
-        tk.END,
-        f"DATE: {email['timestamp']}\n\n"
-    )
-
-    # AI analysis
-
-    email_details_text.insert(
-        tk.END,
-        "AI ANALYSIS\n",
-        "heading"
-    )
-
-    email_details_text.insert(
-        tk.END,
-        f"Summary:\n{email['summary']}\n\n"
-    )
-
-    email_details_text.insert(
-        tk.END,
-        f"Priority: {email['priority']}\n"
-        f"Urgency: {email['urgency']}\n"
-        f"Category: {email['category']}\n\n"
-    )
-
-    # Action information
-
-    email_details_text.insert(
-        tk.END,
-        "ACTION INFORMATION\n",
-        "heading"
-    )
-
-    email_details_text.insert(
-        tk.END,
-        f"Action Required: "
-        f"{'Yes' if email['action_required'] else 'No'}\n"
-    )
-
-    email_details_text.insert(
-        tk.END,
-        f"Description: {email['action_description']}\n"
-    )
-
-    email_details_text.insert(
-        tk.END,
-        f"Deadline: {email['deadline'] or 'None'}\n"
-    )
-
-    email_details_text.insert(
-        tk.END,
-        f"Reason: {email['reason']}\n\n"
-    )
-
-    # Original email
-
-    email_details_text.insert(
-        tk.END,
-        "ORIGINAL EMAIL\n",
-        "heading"
-    )
-
-    email_details_text.insert(
-        tk.END,
-        email["body"] or "No email body available."
-    )
-
-    email_details_text.tag_configure(
-        "heading",
-        foreground=gold,
-        font=("Arial", 13, "bold")
-    )
-
-    email_details_text.config(state="disabled")
-
-    details_canvas.yview_moveto(0)
-
-
-# ============================================================
-# ACTION CENTRE / TO-DO
-# ============================================================
-
-def load_todo():
-    for widget in todo_frame.winfo_children():
-        widget.destroy()
-
-    account_email = selected_account.get()
-
-    heading = tk.Label(
-        todo_frame,
-        text="ACTION CENTRE",
-        bg=bgcolor,
-        fg=gold,
-        font=("Arial", 24, "bold")
-    )
-    heading.pack(fill="x", pady=(25, 5))
-
-    subtitle = tk.Label(
-        todo_frame,
-        text="Your email actions, deadlines and personal tasks",
-        bg=bgcolor,
-        fg=white,
-        font=("Arial", 11)
-    )
-    subtitle.pack(fill="x", pady=(0, 15))
-
-    if not account_email:
-        tk.Label(
-            todo_frame,
-            text="Select a Gmail account from the Dashboard first.",
-            bg=bgcolor,
-            fg=white,
-            font=("Arial", 13)
-        ).pack(pady=40)
-        return
-
-    # Backfill tasks for previously saved action-required emails and keep
-    # pending tasks aligned with the latest email analysis.
-    sync_action_tasks(account_email)
-    tasks = get_tasks(account_email)
-    today = datetime.now().date()
-
-    pending = []
-    completed = []
-    overdue = []
-
-    for task in tasks:
-        if task["status"] == "Completed":
-            completed.append(task)
-        elif task["deadline"]:
-            try:
-                if datetime.strptime(task["deadline"], "%Y-%m-%d").date() < today:
-                    overdue.append(task)
-                else:
-                    pending.append(task)
-            except ValueError:
-                pending.append(task)
-        else:
-            pending.append(task)
-
-    summary = tk.Frame(todo_frame, bg=bgcolor)
-    summary.pack(fill="x", padx=25, pady=(0, 12))
-
-    for label, count in (
-        ("PENDING", len(pending)),
-        ("OVERDUE", len(overdue)),
-        ("COMPLETED", len(completed))
-    ):
-        card = tk.Frame(summary, bg=sidebarcolor, padx=18, pady=10)
-        card.pack(side="left", expand=True, fill="x", padx=6)
-        tk.Label(
-            card, text=str(count), bg=sidebarcolor,
-            fg=gold, font=("Arial", 20, "bold")
-        ).pack()
-        tk.Label(
-            card, text=label, bg=sidebarcolor,
-            fg=white, font=("Arial", 9, "bold")
-        ).pack()
-
-    toolbar = tk.Frame(todo_frame, bg=bgcolor)
-    toolbar.pack(fill="x", padx=32, pady=(0, 10))
-
-    tk.Button(
-        toolbar,
-        text="+ ADD TASK",
-        bg=buttoncolor,
-        fg=gold,
-        activebackground=lightgold,
-        activeforeground=dark,
-        relief="flat",
-        font=("Arial", 10, "bold"),
-        padx=14,
-        pady=8,
-        command=lambda: create_manual_task(account_email)
-    ).pack(side="right")
-
-    body = tk.Frame(todo_frame, bg=bgcolor)
-    body.pack(fill="both", expand=True, padx=25, pady=(0, 15))
-
-    task_canvas = tk.Canvas(
-        body, bg=bgcolor, highlightthickness=0
-    )
-    task_scrollbar = ttk.Scrollbar(
-        body, orient="vertical", command=task_canvas.yview
-    )
-    task_inner = tk.Frame(task_canvas, bg=bgcolor)
-    task_window = task_canvas.create_window(
-        (0, 0), window=task_inner, anchor="nw"
-    )
-
-    task_inner.bind(
-        "<Configure>",
-        lambda event: task_canvas.configure(
-            scrollregion=task_canvas.bbox("all")
-        )
-    )
-    task_canvas.bind(
-        "<Configure>",
-        lambda event: task_canvas.itemconfigure(
-            task_window, width=event.width
-        )
-    )
-    task_canvas.configure(yscrollcommand=task_scrollbar.set)
-    task_canvas.pack(side="left", fill="both", expand=True)
-    task_scrollbar.pack(side="right", fill="y")
-    enable_mousewheel_scrolling(task_canvas)
-
-    def add_section(title, items, section_color=None):
-        tk.Label(
-            task_inner,
-            text=title,
-            bg=bgcolor,
-            fg=section_color or gold,
-            font=("Arial", 14, "bold")
-        ).pack(anchor="w", padx=8, pady=(12, 7))
-
-        if not items:
-            tk.Label(
-                task_inner,
-                text="Nothing here.",
-                bg=bgcolor,
-                fg="#999999",
-                font=("Arial", 10)
-            ).pack(anchor="w", padx=12, pady=(0, 8))
+from matplotlib.figure import Figure
+
+from backend import ai, gmail
+from backend import database as db
+
+# ---------------- look ----------------
+BG, CARD, CARD2 = "#0B0D10", "#15181E", "#20242C"
+GOLD, GOLD_DARK, DARK = "#D4AF37", "#8C7324", "#111111"
+TEXT, MUTED, RED, TEAL, PURPLE = "#FFFFFF", "#9AA3B2", "#E5484D", "#2FA37A", "#8B5CF6"
+PRIORITY_COLOR = {"Urgent": RED, "Important": "#D4A72C", "Normal": "#3B82F6", "Low": "#8B93A1"}
+FONT = "Segoe UI"
+PAGES = ["Dashboard", "Inbox", "Analyzer", "Action Centre", "Settings"]
+RANGES = {"Today": 1, "Last 3 days": 3, "Last 7 days": 7, "Last 30 days": 30}
+
+
+def text(parent, value="", size=13, color=TEXT, bold=False, **options):
+    return ctk.CTkLabel(parent, text=value, text_color=color,
+                        font=(FONT, size, "bold" if bold else "normal"), **options)
+
+
+def button(parent, label, command, kind="primary", **options):
+    look = {"primary": dict(fg_color=GOLD, hover_color="#E6C55A", text_color=DARK),
+            "ghost": dict(fg_color=CARD2, hover_color="#2C323C", text_color=TEXT),
+            "danger": dict(fg_color="#7A2E2E", hover_color="#9C3A3A", text_color=TEXT)}[kind]
+    options.setdefault("height", 36)
+    return ctk.CTkButton(parent, text=label, command=command, corner_radius=8,
+                         font=(FONT, 13, "bold"), **look, **options)
+
+
+def card(parent, **options):
+    return ctk.CTkFrame(parent, fg_color=CARD, corner_radius=12, **options)
+
+
+def on_click(widget, command):
+    """Make a widget and everything inside it clickable."""
+    widget.bind("<Button-1>", lambda event: command())
+    for child in widget.winfo_children():
+        on_click(child, command)
+
+
+def short(value, length):
+    value = " ".join((value or "").split())
+    return value if len(value) <= length else value[:length - 1] + "…"
+
+
+def when(seconds, full=False):
+    moment = datetime.fromtimestamp(seconds or 0)
+    if full:
+        return moment.strftime("%d %b %Y, %I:%M %p")
+    return moment.strftime("%I:%M %p" if moment.date() == date.today() else "%d %b")
+
+
+def sender_name(email):
+    name, address = parseaddr(email["sender"] or "")
+    return name or address or "Unknown sender"
+
+
+class App(ctk.CTk):
+    def __init__(self):
+        super().__init__(fg_color=BG)
+        ctk.set_appearance_mode("dark")
+        self.title("MailMind - AI Email Assistant")
+        self.geometry("1200x700")
+        self.minsize(1000, 600)
+        db.initialize_database()
+
+        self.accounts = {}          # email address -> label
+        self.account = ""           # the selected address
+        self.page = "Dashboard"
+        self.filter = "All"         # Inbox priority filter
+        self.selected = None        # email open in the Inbox
+        self.busy = False           # a fetch is running
+        self.clutter_free = False   # Inbox hides promotions and low-priority mail
+        self.search = ""            # Inbox search text
+        self.status = ctk.StringVar()
+        self.date_from = ctk.StringVar(value=date.today().isoformat())   # date range on the Dashboard
+        self.date_to = ctk.StringVar(value=date.today().isoformat())
+        self.progress = ctk.DoubleVar()
+
+        self.build_sidebar()
+        self.content = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        self.content.pack(side="left", fill="both", expand=True)
+        self.reload_accounts()
+
+    # ---------------- navigation ----------------
+
+    def build_sidebar(self):
+        bar = ctk.CTkFrame(self, width=210, fg_color=CARD, corner_radius=0)
+        bar.pack(side="left", fill="y")
+        bar.pack_propagate(False)
+        text(bar, "MAIL MIND", 22, GOLD, bold=True).pack(pady=(28, 24))
+        self.nav = {}
+        for name in PAGES:
+            self.nav[name] = ctk.CTkButton(
+                bar, text=name, anchor="w", height=40, corner_radius=8, font=(FONT, 14),
+                fg_color="transparent", hover_color=CARD2, command=lambda page=name: self.show(page))
+            self.nav[name].pack(fill="x", padx=12, pady=3)
+        button(bar, "+ Add account", self.add_account, "ghost").pack(side="bottom", fill="x", padx=12, pady=(8, 18))
+        self.account_menu = ctk.CTkOptionMenu(
+            bar, command=self.select_account, dynamic_resizing=False, font=(FONT, 12),
+            fg_color=CARD2, button_color=CARD2, button_hover_color=GOLD_DARK)
+        self.account_menu.pack(side="bottom", fill="x", padx=12)
+        text(bar, "ACCOUNT", 11, MUTED).pack(side="bottom", anchor="w", padx=14)
+
+    def show(self, page=None):
+        """Clear the content area and draw a page (the current one again if none is given)."""
+        self.page = page or self.page
+        for name, nav_button in self.nav.items():
+            active = name == self.page
+            nav_button.configure(fg_color=GOLD if active else "transparent",
+                                 text_color=DARK if active else TEXT)
+        for widget in self.content.winfo_children():
+            widget.destroy()
+        if not self.account and self.page != "Settings":
+            self.header(self.page, "No Gmail account connected yet")
+            button(self.content, "+ Add a Gmail account", self.add_account).pack(pady=60)
+            return
+        getattr(self, "page_" + self.page.lower().replace(" ", "_"))()
+
+    def header(self, title, subtitle=""):
+        head = ctk.CTkFrame(self.content, fg_color="transparent")
+        head.pack(fill="x", padx=28, pady=(24, 12))
+        left = ctk.CTkFrame(head, fg_color="transparent")
+        left.pack(side="left")
+        text(left, title, 26, bold=True).pack(anchor="w")
+        text(left, subtitle, 13, MUTED).pack(anchor="w")
+        return head
+
+    # ---------------- accounts ----------------
+
+    def reload_accounts(self, select=None):
+        self.accounts = {a["email"]: a["label"] for a in db.get_accounts()}
+        addresses = list(self.accounts)
+        if select in self.accounts:
+            self.account = select
+        elif self.account not in self.accounts:
+            self.account = addresses[0] if addresses else ""
+        self.account_menu.configure(values=addresses or ["No account"])
+        self.account_menu.set(self.account or "No account")
+        self.show()
+
+    def select_account(self, address):
+        if address in self.accounts:
+            self.account, self.selected = address, None
+            self.show()
+
+    def add_account(self):
+        label = ctk.CTkInputDialog(title="Add Gmail account",
+                                   text="Short name for this account (for example: personal)").get_input()
+        if not label:
+            return
+        label = label.strip()
+        if not gmail.valid_label(label):
+            messagebox.showerror("Invalid name", "Use only letters, numbers, - and _.", parent=self)
             return
 
-        for task in items:
-            card = tk.Frame(
-                task_inner, bg=sidebarcolor, padx=14, pady=12
-            )
-            card.pack(fill="x", padx=5, pady=5)
-
-            top = tk.Frame(card, bg=sidebarcolor)
-            top.pack(fill="x")
-
-            checked = tk.BooleanVar(
-                value=(task["status"] == "Completed")
-            )
-            check = tk.Checkbutton(
-                top,
-                text=task["task_description"],
-                variable=checked,
-                onvalue=True,
-                offvalue=False,
-                bg=sidebarcolor,
-                fg=white,
-                selectcolor=buttoncolor,
-                activebackground=sidebarcolor,
-                activeforeground=gold,
-                font=("Arial", 11, "bold"),
-                wraplength=650,
-                justify="left",
-                command=lambda task_id=task["task_id"], var=checked:
-                    update_task_status(
-                        account_email,
-                        task_id,
-                        "Completed" if var.get() else "Pending"
-                    )
-            )
-            check.pack(side="left", fill="x", expand=True)
-
-            details = (
-                f"From: {task['source_sender'] or 'Personal task'}    "
-                f"Deadline: {task['deadline'] or 'Not specified'}    "
-                f"Priority: {task['priority']}"
-            )
-            priority_color = {
-                "Critical": "#FF7777",
-                "Important": gold,
-                "Normal": "#8BCB9B"
-            }.get(task["priority"], "#BBBBBB")
-            tk.Label(
-                card,
-                text=details,
-                bg=sidebarcolor,
-                fg=priority_color,
-                font=("Arial", 9, "bold"),
-                anchor="w"
-            ).pack(fill="x", padx=(28, 0), pady=(4, 7))
-
-            if task["source_subject"]:
-                tk.Label(
-                    card,
-                    text=f"Email: {task['source_subject']}",
-                    bg=sidebarcolor,
-                    fg="#999999",
-                    font=("Arial", 9),
-                    anchor="w",
-                    wraplength=750,
-                    justify="left"
-                ).pack(fill="x", padx=(28, 0), pady=(0, 6))
-
-            actions = tk.Frame(card, bg=sidebarcolor)
-            actions.pack(fill="x", padx=(28, 0))
-
-            if task["email_id"]:
-                tk.Button(
-                    actions,
-                    text="VIEW EMAIL",
-                    bg=buttoncolor,
-                    fg=gold,
-                    relief="flat",
-                    command=lambda email_id=task["email_id"]:
-                        (show_page("Inbox"), show_email_details(email_id))
-                ).pack(side="left")
-
-            tk.Button(
-                actions,
-                text="DELETE TASK",
-                bg="#713333",
-                fg=white,
-                relief="flat",
-                command=lambda task_id=task["task_id"]:
-                    confirm_delete_task(account_email, task_id)
-            ).pack(side="right")
-
-    add_section("OVERDUE", overdue, "#FF7777")
-    add_section("PENDING", pending)
-    add_section("COMPLETED", completed, "#8BCB9B")
-
-
-def update_task_status(account_email, task_id, status):
-    set_task_status(task_id, account_email, status)
-    load_todo()
-
-
-def confirm_delete_task(account_email, task_id):
-    if messagebox.askyesno(
-        "Delete Task",
-        "Delete this task? The original email will not be deleted.",
-        parent=root
-    ):
-        delete_task(task_id, account_email)
-        load_todo()
-
-
-def create_manual_task(account_email):
-    description = simpledialog.askstring(
-        "Add Personal Task", "What do you need to do?", parent=root
-    )
-    if description is None:
-        return
-    description = description.strip()
-    if not description:
-        messagebox.showwarning("Missing Task", "Enter a task description.", parent=root)
-        return
-
-    date_window = tk.Toplevel(root)
-    date_window.title("Task Deadline")
-    date_window.configure(bg=sidebarcolor)
-    date_window.transient(root)
-    date_window.grab_set()
-    date_window.resizable(False, False)
-
-    tk.Label(
-        date_window, text="DEADLINE (DD-MM-YYYY)",
-        bg=sidebarcolor, fg=gold, font=("Arial", 10, "bold")
-    ).pack(anchor="w", padx=18, pady=(18, 7))
-
-    date_row = tk.Frame(date_window, bg=sidebarcolor)
-    date_row.pack(fill="x", padx=18)
-
-    deadline_entry = tk.Entry(
-        date_row, width=20, font=("Arial", 11),
-        bg="#20242C", fg=white, insertbackground=white, relief="flat"
-    )
-    deadline_entry.pack(side="left", ipady=7)
-    deadline_entry.insert(0, "DD-MM-YYYY")
-
-    tk.Button(
-        date_row, text="📅", bg=buttoncolor, fg=gold, relief="flat",
-        activebackground=lightgold,
-        command=lambda: open_calendar(deadline_entry, date_window)
-    ).pack(side="left", padx=(8, 0))
-
-    tk.Label(
-        date_window, text="Leave blank if there is no deadline.",
-        bg=sidebarcolor, fg="#AAAAAA", font=("Arial", 9)
-    ).pack(anchor="w", padx=18, pady=(7, 14))
-
-    def save_task():
-        entered_date = deadline_entry.get().strip()
-        deadline_iso = None
-        if entered_date and entered_date != "DD-MM-YYYY":
+        def work():     # runs in the background so the window stays responsive
             try:
-                deadline_iso = datetime.strptime(
-                    entered_date, "%d-%m-%Y"
-                ).strftime("%Y-%m-%d")
+                _, address = gmail.connect(label)
+                db.save_account(address, label)
+                self.after(0, lambda: self.reload_accounts(address))
+            except Exception as error:
+                self.after(0, lambda m=str(error): messagebox.showerror("Sign-in failed", m, parent=self))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def remove_account(self, address):
+        if messagebox.askyesno(
+                "Remove account",
+                f"Remove {address} from MailMind?\n\nIts saved emails and tasks will be deleted "
+                "from this app. Nothing is changed in Gmail.", parent=self):
+            gmail.remove_token(self.accounts[address])
+            db.delete_account(address)
+            self.reload_accounts()
+
+    # ---------------- fetching mail ----------------
+
+    def set_range(self, name):
+        """A preset fills in the two date boxes; they can still be edited by hand."""
+        self.date_from.set((date.today() - timedelta(days=RANGES[name] - 1)).isoformat())
+        self.date_to.set(date.today().isoformat())
+
+    def fetch_range(self):
+        """Fetch every email received from the From date to the To date, both included."""
+        try:
+            first, last = date.fromisoformat(self.date_from.get().strip()), date.fromisoformat(self.date_to.get().strip())
+        except ValueError:
+            messagebox.showerror("Invalid date", "Write both dates as YYYY-MM-DD, for example 2026-11-30.", parent=self)
+            return
+        if last < first:
+            messagebox.showerror("Invalid range", "The To date is earlier than the From date.", parent=self)
+            return
+        midnight = datetime.min.time()
+        self.fetch(datetime.combine(first, midnight).timestamp(),
+                   datetime.combine(last + timedelta(days=1), midnight).timestamp())
+
+    def fetch(self, since=None, until=None):
+        """Analyse mail between two times; with no times, sync mail newer than the latest saved email."""
+        if self.busy:
+            return
+        account, label = self.account, self.accounts[self.account]
+        if since is None:
+            saved = db.get_emails(account)
+            since = saved[0]["received_at"] if saved else time.time() - 7 * 86400
+
+        def progress(done, total, provider):
+            via = f"  ·  via {provider}" if provider else ""
+            self.after(0, lambda: (self.progress.set(done / total if total else 1),
+                                   self.status.set(f"Analysing {done} of {total}{via}")))
+
+        def work():
+            try:
+                service, _ = gmail.connect(label)
+                analysed, failed = gmail.fetch_emails(
+                    service, since, until, db.get_saved_ids(account),
+                    lambda email: db.save_email(account, email), progress)
+                message = f"Done: {analysed} new email(s) analysed" if analysed or failed else "No new emails."
+                message += f", {failed} failed." if failed else ""
+            except Exception as error:
+                message = f"Fetch failed: {error}"
+            self.after(0, lambda: self.fetch_finished(message))
+
+        self.busy = True
+        self.progress.set(0)
+        self.status.set("Connecting to Gmail...")
+        self.show()
+        threading.Thread(target=work, daemon=True).start()
+
+    def fetch_finished(self, message):
+        self.busy = False
+        self.status.set(message)
+        self.show()
+
+    # ---------------- shared pieces ----------------
+
+    def email_row(self, parent, email):
+        """One email in a list: sender, time, subject, priority and category."""
+        row = ctk.CTkFrame(parent, fg_color=CARD2, corner_radius=8, cursor="hand2")
+        row.pack(fill="x", pady=3, padx=2)
+        top = ctk.CTkFrame(row, fg_color="transparent")
+        top.pack(fill="x", padx=12, pady=(6, 0))
+        text(top, short(sender_name(email), 28), 13, bold=True, height=20).pack(side="left")
+        text(top, when(email["received_at"]), 11, MUTED, height=20).pack(side="right")
+        text(row, short(email["subject"], 44), 12, height=20, anchor="w").pack(fill="x", padx=12)
+        tags = ctk.CTkFrame(row, fg_color="transparent")
+        tags.pack(fill="x", padx=12, pady=(0, 6))
+        text(tags, "●", 11, PRIORITY_COLOR[email["priority"]], height=18).pack(side="left")
+        text(tags, f" {email['priority']}  ·  {email['category']}", 11, MUTED, height=18).pack(side="left")
+        on_click(row, lambda: self.open_email(email["email_id"]))
+
+    def open_email(self, email_id):
+        self.selected = email_id
+        if self.page == "Inbox":
+            self.read()
+        else:
+            self.filter = "All"
+            self.show("Inbox")
+
+    # ---------------- Dashboard ----------------
+
+    def page_dashboard(self):
+        emails = db.get_emails(self.account)
+        open_tasks = [task for task in db.get_tasks(self.account) if not task["done"]]
+        self.header("Dashboard", self.account)
+
+        stats = ctk.CTkFrame(self.content, fg_color="transparent")
+        stats.pack(fill="x", padx=22)
+        for column, (name, value) in enumerate([
+                ("EMAILS", len(emails)),
+                ("URGENT", sum(e["priority"] == "Urgent" for e in emails)),
+                ("IMPORTANT", sum(e["priority"] == "Important" for e in emails)),
+                ("OPEN TASKS", len(open_tasks))]):
+            box = card(stats)
+            box.grid(row=0, column=column, padx=6, sticky="ew")
+            stats.grid_columnconfigure(column, weight=1, uniform="stat")
+            text(box, name, 11, MUTED, bold=True).pack(anchor="w", padx=18, pady=(14, 0))
+            text(box, str(value), 30, bold=True).pack(anchor="w", padx=18, pady=(0, 12))
+
+        box = card(self.content)
+        box.pack(fill="x", padx=28, pady=14)
+        text(box, "Get mail", 16, bold=True).pack(anchor="w", padx=18, pady=(14, 0))
+        text(box, "Only emails that are not saved yet are analysed.", 12, MUTED).pack(anchor="w", padx=18)
+        row = ctk.CTkFrame(box, fg_color="transparent")
+        row.pack(fill="x", padx=18, pady=10)
+        state = "disabled" if self.busy else "normal"
+        button(row, "Sync new mail", self.fetch, state=state).pack(side="left")
+        row = ctk.CTkFrame(box, fg_color="transparent")
+        row.pack(fill="x", padx=18, pady=(0, 10))
+        text(row, "Or a date range:", 12, MUTED).pack(side="left")
+        for name, variable in (("From", self.date_from), ("To", self.date_to)):
+            text(row, name, 12, MUTED).pack(side="left", padx=(12, 6))
+            ctk.CTkEntry(row, textvariable=variable, width=110, fg_color=CARD2, border_color=GOLD_DARK).pack(side="left")
+        period = ctk.CTkOptionMenu(row, values=list(RANGES), width=130, fg_color=CARD2, button_color=CARD2,
+                                   button_hover_color=GOLD_DARK, command=self.set_range)
+        period.set("Quick pick")
+        period.pack(side="left", padx=12)
+        button(row, "Fetch range", self.fetch_range, "ghost", width=110, state=state).pack(side="left")
+        ctk.CTkProgressBar(box, variable=self.progress, progress_color=GOLD, fg_color=CARD2).pack(fill="x", padx=18)
+        text(box, textvariable=self.status, size=12, color=MUTED).pack(anchor="w", padx=18, pady=(2, 12))
+
+        box = card(self.content)
+        box.pack(fill="both", expand=True, padx=28, pady=(0, 20))
+        text(box, "Needs your attention", 16, bold=True).pack(anchor="w", padx=18, pady=(14, 6))
+        attention = [e for e in emails if e["priority"] in ("Urgent", "Important")][:6]
+        holder = ctk.CTkScrollableFrame(box, fg_color="transparent")
+        holder.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        for email in attention:
+            self.email_row(holder, email)
+        if not attention:
+            text(holder, "Nothing urgent or important right now.", 13, MUTED).pack(pady=20)
+
+    # ---------------- Inbox ----------------
+
+    def page_inbox(self):
+        head = self.header("Inbox", self.account)
+        button(head, "Clear inbox", self.clear_inbox, "danger", width=110).pack(side="right")
+        choose = ctk.CTkSegmentedButton(
+            head, values=["All"] + ai.PRIORITIES, command=self.set_filter, font=(FONT, 12),
+            fg_color=CARD, unselected_color=CARD, selected_color=GOLD_DARK, selected_hover_color=GOLD_DARK)
+        choose.set(self.filter)
+        choose.pack(side="right", padx=12)
+
+        body = ctk.CTkFrame(self.content, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=28, pady=(0, 20))
+        left = ctk.CTkFrame(body, fg_color="transparent")
+        left.pack(side="left", fill="y", padx=(0, 14))
+        tools = ctk.CTkFrame(left, fg_color="transparent")
+        tools.pack(fill="x", pady=(0, 8))
+        find = ctk.CTkEntry(tools, placeholder_text="Search sender, subject or summary", fg_color=CARD,
+                            border_color=CARD2, height=36)
+        find.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        if self.search:
+            find.insert(0, self.search)
+        find.bind("<KeyRelease>", lambda event: self.fill_list(find.get()))
+        on = self.clutter_free
+        ctk.CTkButton(tools, text="✓ Clutter-free on" if on else "✨ Clutter-free mode", width=160, height=36,
+                      corner_radius=18, font=(FONT, 13, "bold"), text_color=TEXT, command=self.toggle_clutter,
+                      fg_color=TEAL if on else PURPLE, hover_color="#258463" if on else "#7C3AED").pack(side="left")
+        self.count = text(left, "", 12, MUTED)
+        self.count.pack(anchor="w", padx=4)
+        self.listing = ctk.CTkScrollableFrame(left, width=360, fg_color=CARD, corner_radius=12)
+        self.listing.pack(fill="both", expand=True)
+        self.fill_list()
+        self.reader = card(body)
+        self.reader.pack(side="left", fill="both", expand=True)
+        self.read()
+
+    def fill_list(self, search=None):
+        """Draw the email list, applying the priority filter, clutter-free mode and the search text."""
+        for widget in self.listing.winfo_children():
+            widget.destroy()
+        emails = db.get_emails(self.account, None if self.filter == "All" else self.filter)
+        total = len(emails)
+        if self.clutter_free:
+            emails = [e for e in emails if e["category"] != "Promotions" and e["priority"] != "Low"]
+        if search is not None:
+            self.search = search
+        words = self.search.lower().strip()
+        if words:
+            emails = [e for e in emails if words in f"{e['sender']} {e['subject']} {e['summary']}".lower()]
+        self.count.configure(text=f"Showing {min(len(emails), 200)} of {total} email(s)")
+        for email in emails[:200]:                      # drawing more rows than this gets slow
+            self.email_row(self.listing, email)
+        if not emails:
+            text(self.listing, "No emails match.", 13, MUTED).pack(pady=30)
+
+    def set_filter(self, value):
+        self.filter = value
+        self.show()
+
+    def toggle_clutter(self):
+        self.clutter_free = not self.clutter_free
+        self.show()
+
+    def read(self):
+        """Show the selected email in the reading pane."""
+        for widget in self.reader.winfo_children():
+            widget.destroy()
+        email = db.get_email(self.selected) if self.selected else None
+        if not email:
+            text(self.reader, "Select an email to read it.", 14, MUTED).pack(expand=True)
+            return
+        name, address = parseaddr(email["sender"] or "")
+        text(self.reader, email["subject"], 19, bold=True, wraplength=480, justify="left").pack(
+            anchor="w", padx=22, pady=(20, 2))
+        text(self.reader, f"{name or address}  <{address}>", 12, MUTED).pack(anchor="w", padx=22)
+        text(self.reader, when(email["received_at"], full=True), 12, MUTED).pack(anchor="w", padx=22)
+
+        box = ctk.CTkFrame(self.reader, fg_color=CARD2, corner_radius=10)
+        box.pack(fill="x", padx=22, pady=14)
+        tags = ctk.CTkFrame(box, fg_color="transparent")
+        tags.pack(anchor="w", padx=14, pady=(10, 0))
+        text(tags, "●", 13, PRIORITY_COLOR[email["priority"]]).pack(side="left")
+        text(tags, " AI summary", 12, MUTED, bold=True).pack(side="left", padx=(0, 10))
+        # The two labels are menus, so a wrong AI answer can be corrected by hand.
+        for field, choices in (("priority", ai.PRIORITIES), ("category", ai.CATEGORIES)):
+            menu = ctk.CTkOptionMenu(tags, values=choices, width=120, height=26, font=(FONT, 12), fg_color=CARD,
+                                     button_color=CARD, button_hover_color=GOLD_DARK,
+                                     command=lambda value, field=field: self.correct(field, value))
+            menu.set(email[field])
+            menu.pack(side="left", padx=3)
+        text(box, email["summary"], 13, wraplength=430, justify="left").pack(anchor="w", padx=14, pady=(2, 10))
+        if email["action"]:
+            due = f"   (due {email['deadline']})" if email["deadline"] else ""
+            text(box, f"To do: {email['action']}{due}", 13, GOLD, bold=True, wraplength=430,
+                 justify="left").pack(anchor="w", padx=14, pady=(0, 10))
+
+        button(self.reader, "Draft a reply", lambda: self.draft_reply(email), "ghost", width=130,
+               height=30).pack(anchor="w", padx=22)
+        body = ctk.CTkTextbox(self.reader, fg_color=CARD, text_color=TEXT, wrap="word", font=(FONT, 13))
+        body.insert("1.0", email["body"] or "This email has no readable text.")
+        body.configure(state="disabled")
+        body.pack(fill="both", expand=True, padx=16, pady=(0, 14))
+
+    def correct(self, field, value):
+        db.correct_email(self.selected, field, value)
+        self.fill_list()
+        self.read()
+
+    def draft_reply(self, email):
+        """Open a window, ask the model for a reply in the background, and let the user copy it."""
+        window = ctk.CTkToplevel(self, fg_color=CARD)
+        window.title("Suggested reply")
+        window.geometry("560x420")
+        window.transient(self)
+        box = ctk.CTkTextbox(window, fg_color=CARD2, text_color=TEXT, wrap="word", font=(FONT, 13))
+        box.insert("1.0", "Writing a reply...")
+        box.pack(fill="both", expand=True, padx=16, pady=(16, 8))
+
+        def copy():
+            self.clipboard_clear()
+            self.clipboard_append(box.get("1.0", "end").strip())
+
+        button(window, "Copy", copy, width=100).pack(pady=(0, 14))
+
+        def work():
+            try:
+                reply = ai.draft_reply(email["sender"], email["subject"], email["body"])
+            except Exception as error:
+                reply = f"Could not write a reply: {error}"
+            self.after(0, lambda: box.winfo_exists() and (box.delete("1.0", "end"), box.insert("1.0", reply)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def clear_inbox(self):
+        if messagebox.askyesno("Clear inbox", f"Delete all saved emails for {self.account} from MailMind?\n\n"
+                               "Nothing is changed in Gmail.", parent=self):
+            db.clear_inbox(self.account)
+            self.selected = None
+            self.show()
+
+    # ---------------- Analyzer ----------------
+
+    def page_analyzer(self):
+        emails = db.get_emails(self.account)
+        self.header("Analyzer", f"{len(emails)} email(s) analysed")
+        if not emails:
+            text(self.content, "Fetch some mail on the Dashboard to see charts here.", 14, MUTED).pack(pady=60)
+            return
+        counts = [sum(e["priority"] == p for e in emails) for p in ai.PRIORITIES]
+        categories = Counter(e["category"] for e in emails).most_common()[::-1]   # largest drawn on top
+
+        figure = Figure(facecolor=CARD, dpi=100 * ctk.ScalingTracker.get_window_scaling(self))
+        donut, bars = figure.subplots(1, 2)
+
+        wedges, _ = donut.pie(counts, colors=[PRIORITY_COLOR[p] for p in ai.PRIORITIES], startangle=90,
+                              counterclock=False, wedgeprops={"width": 0.3, "edgecolor": CARD, "linewidth": 3})
+        donut.text(0, 0.06, str(len(emails)), ha="center", va="center", color=TEXT, fontsize=30, fontweight="bold")
+        donut.text(0, -0.22, "emails", ha="center", va="center", color=MUTED, fontsize=11)
+        donut.legend(wedges, [f"{p}  {n}" for p, n in zip(ai.PRIORITIES, counts)], loc="upper center",
+                     bbox_to_anchor=(0.5, 0.02), ncol=4, frameon=False, labelcolor=TEXT, fontsize=9,
+                     handlelength=1, columnspacing=1.0)
+        donut.set_title("Emails by priority", color=TEXT, fontsize=13, fontweight="bold", loc="left")
+
+        drawn = bars.barh([name for name, _ in categories], [n for _, n in categories], color=TEAL, height=0.55)
+        bars.bar_label(drawn, padding=5, color=TEXT, fontsize=10)
+        bars.set_facecolor(CARD)
+        bars.set_title("Emails by category", color=TEXT, fontsize=13, fontweight="bold", loc="left")
+        bars.tick_params(colors=TEXT, length=0, labelsize=10)
+        bars.xaxis.set_visible(False)
+        bars.margins(x=0.12)
+        for side in bars.spines.values():
+            side.set_visible(False)
+        figure.subplots_adjust(left=0.04, right=0.96, top=0.88, bottom=0.14, wspace=0.45)
+
+        box = card(self.content)
+        box.pack(fill="both", expand=True, padx=28, pady=(0, 20))
+        canvas = FigureCanvasTkAgg(figure, master=box)
+        canvas.draw()
+        canvas.get_tk_widget().pack(fill="both", expand=True, padx=12, pady=12)
+
+    # ---------------- Action Centre ----------------
+
+    def page_action_centre(self):
+        tasks, today = db.get_tasks(self.account), date.today().isoformat()
+        done = [t for t in tasks if t["done"]]
+        overdue = [t for t in tasks if not t["done"] and t["deadline"] and t["deadline"] < today]
+        pending = [t for t in tasks if not t["done"] and t not in overdue]
+        head = self.header("Action Centre",
+                           f"{len(overdue)} overdue  ·  {len(pending)} pending  ·  {len(done)} completed")
+        button(head, "+ Add task", self.add_task, width=110).pack(side="right")
+
+        area = ctk.CTkScrollableFrame(self.content, fg_color="transparent")
+        area.pack(fill="both", expand=True, padx=20, pady=(0, 20))
+        for title, color, items in (("Overdue", RED, overdue), ("Pending", GOLD, pending), ("Completed", MUTED, done)):
+            if items:
+                text(area, f"{title} ({len(items)})", 15, color, bold=True).pack(anchor="w", padx=8, pady=(12, 4))
+            for task in items:
+                self.task_card(area, task)
+        if not tasks:
+            text(area, "No tasks yet. Emails that need an action appear here.", 14, MUTED).pack(pady=60)
+
+    def task_card(self, parent, task):
+        def change(action, *arguments):
+            action(*arguments)
+            self.show()
+
+        box = card(parent)
+        box.pack(fill="x", padx=6, pady=4)
+        top = ctk.CTkFrame(box, fg_color="transparent")
+        top.pack(fill="x", padx=14, pady=(12, 0))
+        check = ctk.CTkCheckBox(top, text="", width=28, fg_color=GOLD, hover_color=GOLD, checkmark_color=DARK,
+                                command=lambda: change(db.set_task_done, task["task_id"], not task["done"]))
+        if task["done"]:
+            check.select()
+        check.pack(side="left")
+        text(top, task["description"], 14, MUTED if task["done"] else TEXT, bold=True, wraplength=640,
+             justify="left").pack(side="left")
+        button(top, "Delete", lambda: change(db.delete_task, task["task_id"]), "ghost", width=70,
+               height=30).pack(side="right")
+        if task["email_id"]:
+            button(top, "View email", lambda: self.open_email(task["email_id"]), "ghost", width=96,
+                   height=30).pack(side="right", padx=6)
+        source = sender_name(task) if task["sender"] else "Personal task"
+        text(box, f"{source}  ·  Due: {task['deadline'] or 'no deadline'}  ·  {task['priority']}", 12,
+             MUTED).pack(anchor="w", padx=50, pady=(0, 12))
+
+    def add_task(self):
+        window = ctk.CTkToplevel(self, fg_color=CARD)
+        window.title("Add task")
+        window.geometry("400x210")
+        window.transient(self)
+        what = ctk.CTkEntry(window, width=350, placeholder_text="What do you need to do?")
+        what.pack(pady=(24, 10))
+        due = ctk.CTkEntry(window, width=350, placeholder_text="Deadline as YYYY-MM-DD (optional)")
+        due.pack()
+
+        def save():
+            deadline = due.get().strip() or None
+            try:
+                if deadline:
+                    date.fromisoformat(deadline)
             except ValueError:
-                messagebox.showerror(
-                    "Invalid Date", "Use DD-MM-YYYY.", parent=date_window
-                )
+                messagebox.showerror("Invalid date", "Use YYYY-MM-DD, for example 2026-11-30.", parent=window)
                 return
-        try:
-            add_manual_task(account_email, description, deadline_iso)
-        except ValueError as error:
-            messagebox.showerror(
-                "Could Not Add Task", str(error), parent=date_window
-            )
+            if what.get().strip():
+                db.add_task(self.account, what.get().strip(), deadline)
+                window.destroy()
+                self.show()
+
+        button(window, "Save task", save).pack(pady=20)
+
+    # ---------------- Settings ----------------
+
+    def page_settings(self):
+        self.header("Settings", "AI model and Gmail accounts")
+        area = ctk.CTkScrollableFrame(self.content, fg_color="transparent")
+        area.pack(fill="both", expand=True, padx=20, pady=(0, 20))
+        settings = ai.load_settings()
+
+        def save(**changes):
+            settings.update(changes)
+            ai.save_settings(settings)
+
+        box = card(area)
+        box.pack(fill="x", padx=8, pady=6)
+        text(box, "AI model", 16, bold=True).pack(anchor="w", padx=18, pady=(14, 6))
+        mode = ctk.CTkSegmentedButton(box, values=["Local", "Cloud"], font=(FONT, 13), width=220,
+                                      selected_color=GOLD_DARK, selected_hover_color=GOLD_DARK,
+                                      command=lambda value: save(mode=value.lower()))
+        mode.set(settings["mode"].title())
+        mode.pack(anchor="w", padx=18)
+        order = " → ".join(provider["name"] for provider in ai.PROVIDERS)
+        text(box, "Local runs on this computer through Ollama: private and unlimited, about 10 seconds per email.\n"
+                  f"Cloud is faster and free but rate limited. Order tried: {order} → Local.",
+             12, MUTED, justify="left").pack(anchor="w", padx=18, pady=(6, 10))
+
+        text(box, "Local model", 13, bold=True).pack(anchor="w", padx=18)
+        models = ai.list_local_models()
+        if models:
+            if settings["local_model"] not in models:
+                save(local_model=models[0])
+            menu = ctk.CTkOptionMenu(box, values=models, width=220, fg_color=CARD2, button_color=CARD2,
+                                     button_hover_color=GOLD_DARK, command=lambda value: save(local_model=value))
+            menu.set(settings["local_model"])
+            menu.pack(anchor="w", padx=18, pady=(2, 12))
+        else:
+            text(box, f"Ollama is not running or has no model. Install one with:  ollama pull {ai.DEFAULT_LOCAL_MODEL}",
+                 12, RED).pack(anchor="w", padx=18, pady=(2, 12))
+
+        text(box, "Cloud API keys (free)", 13, bold=True).pack(anchor="w", padx=18)
+        for provider in ai.PROVIDERS:
+            row = ctk.CTkFrame(box, fg_color="transparent")
+            row.pack(fill="x", padx=18, pady=(6, 0))
+            text(row, provider["name"], 13, width=70, anchor="w").pack(side="left")
+            entry = ctk.CTkEntry(row, width=330, show="•", placeholder_text=f"Key from {provider['key_page']}")
+            if settings["keys"].get(provider["name"]):
+                entry.insert(0, settings["keys"][provider["name"]])
+            entry.pack(side="left")
+            result = text(row, "", 12, MUTED)
+            button(row, "Save & test", lambda p=provider, e=entry, r=result: self.save_key(settings, p, e, r),
+                   "ghost", width=100, height=30).pack(side="left", padx=8)
+            result.pack(side="left")
+            text(box, provider["limit"], 11, MUTED).pack(anchor="w", padx=90)
+        text(box, "").pack(pady=2)
+
+        box = card(area)
+        box.pack(fill="x", padx=8, pady=6)
+        text(box, "Gmail accounts", 16, bold=True).pack(anchor="w", padx=18, pady=(14, 6))
+        for address, label in self.accounts.items():
+            row = ctk.CTkFrame(box, fg_color=CARD2, corner_radius=8)
+            row.pack(fill="x", padx=18, pady=3)
+            text(row, address, 13).pack(side="left", padx=12, pady=8)
+            text(row, label, 12, MUTED).pack(side="left")
+            button(row, "Remove", lambda a=address: self.remove_account(a), "danger", width=80,
+                   height=28).pack(side="right", padx=8)
+        if not self.accounts:
+            text(box, "No accounts connected.", 13, MUTED).pack(anchor="w", padx=18)
+        button(box, "+ Add account", self.add_account, "ghost", width=140).pack(anchor="w", padx=18, pady=14)
+
+    def save_key(self, settings, provider, entry, result):
+        key = entry.get().strip()
+        settings["keys"][provider["name"]] = key
+        ai.save_settings(settings)
+        ai.cooldown.pop(provider["name"], None)
+        if not key:
+            result.configure(text="Removed")
             return
-        date_window.destroy()
-        load_todo()
+        result.configure(text="Testing...")
 
-    buttons = tk.Frame(date_window, bg=sidebarcolor)
-    buttons.pack(fill="x", padx=18, pady=(0, 18))
-    tk.Button(
-        buttons, text="CANCEL", bg=buttoncolor, fg=white,
-        relief="flat", command=date_window.destroy
-    ).pack(side="right", padx=(8, 0))
-    tk.Button(
-        buttons, text="SAVE TASK", bg=gold, fg=dark,
-        relief="flat", command=save_task
-    ).pack(side="right")
-    deadline_entry.focus_set()
+        def work():
+            outcome = ai.test_provider(provider, key)
+            self.after(0, lambda: result.winfo_exists() and result.configure(text=outcome))
 
+        threading.Thread(target=work, daemon=True).start()
 
-# SIDEBAR
-# ============================================================
 
-sidebar = tk.Frame(
-    root,
-    bg=sidebarcolor,
-    width=200
-)
-
-sidebar.place(
-    x=0,
-    y=0,
-    width=200,
-    relheight=1
-)
-
-# SIDEBAR TITLE
-
-sidebar_title = tk.Label(
-    sidebar,
-    text="MAIL MIND",
-    bg=sidebarcolor,
-    fg=gold,
-    font=("Arial", 20, "bold")
-)
-
-sidebar_title.pack(
-    pady=(65, 30)
-)
-
-# SIDEBAR NAVIGATION BUTTONS
-
-navigation_buttons = [
-    "Dashboard",
-    "Inbox",
-    "Important",
-    "Urgent",
-    "Analyzer",
-    "Action Centre"
-]
-
-for names in navigation_buttons:
-
-    button = tk.Button(
-        sidebar,
-        text=names,
-        bg=sidebarcolor,
-        fg=white,
-        activebackground=lightgold,
-        activeforeground=dark,
-        relief="flat",
-        font=("Arial", 11),
-        anchor="w",
-        padx=20,
-        pady=12,
-        command=lambda page=names: show_page(page)
-    )
-
-
-    button.default_color = sidebarbuttoncolor
-    button.default_text_color = white
-
-    button.pack(
-        fill="x",
-        padx=10,
-        pady=5
-    )
-
-
-    button.bind("<Enter>", on_hover)
-    button.bind("<Leave>", on_leave)
-
-# DIM OVERLAY
-
-overlay = tk.Toplevel(root)
-
-overlay.overrideredirect(True)
-overlay.configure(bg=overlaycolor)
-
-overlay.attributes("-alpha", 0.55)
-overlay.attributes("-topmost", True)
-
-overlay.withdraw()
-
-
-def position_overlay(event=None):
-
-    x = main_area.winfo_rootx() + 200
-    y = main_area.winfo_rooty()
-
-    width = main_area.winfo_width() - 200
-    height = main_area.winfo_height()
-
-    if width > 0 and height > 0:
-
-        overlay.geometry(
-            f"{width}x{height}+{x}+{y}"
-        )
-
-main_area.bind(
-    "<Configure>",
-    position_overlay
-)
-
-# SIDEBAR ANIMATION VARIABLES
-
-sidebar_x = 0
-sidebar_target_x = 0
-animation_job = None
-
-def animate_sidebar():
-
-    global sidebar_x, animation_job
-
-
-    if sidebar_x == sidebar_target_x:
-
-        animation_job = None
-        return
-
-
-    if sidebar_x < sidebar_target_x:
-
-        sidebar_x = min(
-            sidebar_x + 20,
-            sidebar_target_x
-        )
-
-    else:
-
-        sidebar_x = max(
-            sidebar_x - 20,
-            sidebar_target_x
-        )
-
-
-    sidebar.place_configure(
-        x=sidebar_x
-    )
-
-    animation_job = root.after(
-        10,
-        animate_sidebar
-    )
-
-
-# SIDEBAR TOGGLE
-
-def toggle_sidebar():
-
-    global sidebar_target_x, animation_job
-
-    if animation_job is not None:
-
-        root.after_cancel(animation_job)
-        animation_job = None    
-
-    # CLOSE SIDEBAR
-    if sidebar_target_x == 0:
-
-        sidebar_target_x = -200
-
-        overlay.withdraw()
-        overlay.attributes("-topmost",True)
-
-        menu_button.config(
-            text="☰"
-        )
-
-    # OPEN SIDEBAR
-    else:
-
-        sidebar_target_x = 0
-
-        menu_button.config(
-            text="←"
-        )
-
-        position_overlay()
-
-        overlay.attributes("-topmost", True)
-        overlay.deiconify()
-        overlay.lift()
-
-    animate_sidebar()
-
-# CLICK OUTSIDE TO CLOSE SIDEBAR
-
-
-def close_sidebar(event):
-
-    if sidebar_target_x == 0:
-
-        toggle_sidebar()
-
-
-overlay.bind(
-    "<Button-1>",
-    close_sidebar
-)
-
-
-# ============================================================
-# MENU BUTTON
-# ============================================================
-
-menu_button = tk.Button(
-    root,
-    text="←",
-
-    bg=buttoncolor,
-    fg=gold,
-
-    activebackground=lightgold,
-    activeforeground=dark,
-
-    relief="flat",
-
-    font=("Arial", 18, "bold"),
-
-    command=toggle_sidebar
-)
-
-menu_button.default_color = buttoncolor
-menu_button.default_text_color = gold
-
-menu_button.bind("<Enter>", on_hover)
-menu_button.bind("<Leave>", on_leave)
-
-menu_button.place(
-    x=15,
-    y=15,
-    width=40,
-    height=40
-)
-
-
-# ============================================================
-# INITIAL APPLICATION STATE
-# ============================================================
-
-# SIDEBAR OPEN AS DEFAULT
-sidebar_x = 0
-sidebar_target_x = 0
-
-#POSITION AND DISPLAY OVERLAY
-root.update_idletasks()
-
-position_overlay()
-
-overlay.deiconify()
-overlay.lift()
-
-#INITIAL BUTTON SYMBOL SS
-menu_button.config(
-    text="←"
-)
-
-#ESTABLISHING TEH STACKING ORDER
-sidebar.lift()
-menu_button.lift()
-
-
-# ============================================================
-# APPLICATION START
-# ============================================================
-
-
-initialize_database()
-show_page("Dashboard")
-load_accounts()
-root.mainloop()
-
+if __name__ == "__main__":
+    App().mainloop()
