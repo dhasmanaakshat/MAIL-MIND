@@ -1,0 +1,30 @@
+# Google OAuth credentials
+credentials.json
+**/credentials*.json
+
+# Gmail authentication tokens
+tokens/
+**/tokens/
+token.json
+**/token.json
+
+# Local databases (may contain private emails)
+*.db
+*.sqlite
+*.sqlite3
+
+# Environment variables and secrets
+.env
+.env.*
+
+# Python environments
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+
+# IDE and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
