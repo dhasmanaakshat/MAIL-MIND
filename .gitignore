@@ -30,3 +30,5 @@ __pycache__/
 Thumbs.db
 # Local AI settings and API keys
 settings.json
+
+report_work/
