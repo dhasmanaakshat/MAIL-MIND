@@ -28,3 +28,7 @@ __pycache__/
 .idea/
 .DS_Store
 Thumbs.db
+# Local AI settings and API keys
+settings.json
+
+report_work/
